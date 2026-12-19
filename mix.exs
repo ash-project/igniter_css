@@ -113,15 +113,15 @@ defmodule IgniterCss.MixProject do
   defp deps do
     [
       {:rustler, "~> 0.38.0", optional: true},
-      {:rustler_precompiled, "~> 0.10 and >= 0.10.1"},
+      {:rustler_precompiled, "~> 0.10"},
       {:igniter, "~> 0.9", optional: true},
-      {:mix_audit, ">= 2.1.5", only: [:dev, :test], runtime: false},
-      {:sobelow, ">= 0.20.0", only: [:dev, :test], runtime: false},
-      {:dialyxir, ">= 1.4.9", only: [:dev, :test], runtime: false},
-      {:ex_check, "~> 0.17 and >= 0.17.1", only: [:dev, :test]},
-      {:credo, ">= 1.7.19", only: [:dev, :test], runtime: false},
-      {:ex_doc, "~> 0.40 and >= 0.40.5", only: [:dev, :test], runtime: false},
-      {:git_ops, "~> 2.13 and >= 2.13.0", only: [:dev, :test], runtime: false}
+      {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
+      {:sobelow, "~> 0.20", only: [:dev, :test], runtime: false},
+      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
+      {:ex_check, "~> 0.17", only: [:dev, :test]},
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+      {:ex_doc, "~> 0.40", only: [:dev, :test], runtime: false},
+      {:git_ops, "~> 2.13", only: [:dev, :test], runtime: false}
     ]
   end
 
