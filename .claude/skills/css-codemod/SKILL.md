@@ -41,7 +41,7 @@ recursing is what it prevents).
 
 - No `unwrap`/`expect`/indexing reachable from a NIF. Rustler catches panics, but
   a **stack overflow aborts** and takes the VM down.
-- Every parse goes through `ParseCtx::try_new` — Biome 0.5.8 panics on some
+- Every parse goes through `ParseCtx::try_new` — Biome 0.7.3 panics on some
   input ("parser is no longer progressing").
 - `check_nesting` before any parse. Limit 256; real CSS is depth ~7.
 - Caller text spliced in must pass the same nesting limit, or you write a file

@@ -16,29 +16,24 @@ path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# The biome crates are Biome-internal, published at 0.5.x with no API stability
-# guarantee, and they churn between patch releases. Pinned with `=` on purpose:
-# upgrading is a deliberate, tested activity, never a `cargo update`.
+# The biome crates are Biome-internal, published with no API stability
+# guarantee, and what they accept and how they recover from an error changes
+# between releases. Pinned with `=` on purpose: upgrading is a deliberate, tested
+# activity, never a `cargo update`.
 #
-# 0.5.8 is the newest published version of biome_css_parser and biome_css_syntax,
-# and the newest biome_rowan they accept (both require biome_rowan ^0.5.7).
-# biome_rowan 0.7.0 is published, but pairing it with them puts two incompatible
-# rowan versions in the graph and the crate no longer compiles.
+# Upstream releases them together and each requires the others at its own
+# version, so all of them move at once. igniter_js pins the same release.
 #
-# 0.5.8 is reachable only because this crate does not depend on
-# biome_css_formatter. That crate is stuck at 0.5.7 and requires biome_css_syntax
-# ^0.5.7 and biome_rowan ^0.5.7, so adding it would drag the whole graph back a
-# release -- which is exactly why igniter_js, which does format CSS, pins its
-# entire biome set to 0.5.7.
-#
-# We do not format: IgniterCss.Transform::beautify is a byte-preserving
-# pretty-printer written against the CST. Keep it that way, or this pin drops.
-biome_css_parser = "=0.5.8"
-biome_css_syntax = "=0.5.8"
-biome_rowan = "=0.5.8"
+# On an upgrade, look again at what this crate says of "Biome 0.7.3", and measure
+# the constants in src/stack.rs again.
+biome_css_parser = "=0.7.3"
+biome_css_syntax = "=0.7.3"
+biome_rowan = "=0.7.3"
 # Already in the graph through biome_css_parser; named here only for the
-# `Diagnostic` trait, which is how a parse error gives up its span.
-biome_diagnostics = "=0.5.8"
+# `Diagnostic` trait, which is how a parse error gives up its span, and for
+# `CssFileSource`, which the parser is called with.
+biome_diagnostics = "=0.7.3"
+biome_languages = "=0.7.3"
 rustler = "=0.38.0"
 
 [dev-dependencies]

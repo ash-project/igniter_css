@@ -250,12 +250,11 @@ defmodule IgniterCss.TransformTest do
                  fixture("kitchen_sink.css")
                ])
 
-      # Round-tripping is the property that matters: the Phoenix fixture carries
-      # one parse diagnostic of its own (`@custom-variant ... *`), and merging
-      # must not add any, but it does not have to remove it either.
-      {_status, validation} = IgniterCss.validate(merged)
+      # Neither fixture has a parse diagnostic of its own, and merging must not
+      # add one.
+      assert {:ok, validation} = IgniterCss.validate(merged)
       assert validation.round_trips
-      assert validation.diagnostics == 1
+      assert validation.diagnostics == 0
     end
   end
 end

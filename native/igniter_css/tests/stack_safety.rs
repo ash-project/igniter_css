@@ -130,7 +130,7 @@ fn the_error_says_what_happened() {
     );
 }
 
-/// Biome 0.5.8 panics on some inputs with "The parser is no longer
+/// Biome 0.7.3 panics on some inputs with "The parser is no longer
 /// progressing". This one was found by the property tests and shrunk by
 /// proptest; the seed is kept in tests/property.proptest-regressions.
 ///

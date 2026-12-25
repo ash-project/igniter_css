@@ -26,6 +26,7 @@ use crate::helpers::encode_response;
 use crate::ops::declaration::{Important, SetOptions};
 use crate::ops::tidy::DedupeOptions;
 use crate::ops::{at_rule, declaration, rule, tidy, Outcome};
+use crate::stack::{needed, with_stack};
 use crate::transform;
 use rustler::{Env, NifResult, NifStruct, Term};
 
@@ -199,10 +200,12 @@ fn describe(e: CssError) -> String {
     e.to_string()
 }
 
-/// Encode a mutating op's result.
+/// Run an op on a stack that fits the texts it reads (see [`crate::stack`]) and
+/// encode its result. The list names every text of the caller's.
 macro_rules! respond {
-    ($env:expr, $atom:expr, $call:expr) => {{
-        match $call {
+    ($env:expr, $atom:expr, [$($text:expr),+], $call:expr) => {{
+        let size = 0usize$(.saturating_add(needed(&$text)))+;
+        match with_stack(size, || $call).and_then(|result| result) {
             Ok(value) => encode_response($env, atoms::ok(), $atom, value),
             Err(e) => encode_response($env, atoms::error(), $atom, describe(e)),
         }
@@ -223,6 +226,7 @@ fn ensure_at_rule_nif(
     respond!(
         env,
         atoms::ensure_at_rule_nif(),
+        [source, line],
         at_rule::ensure_at_rule_line(&source, &line, opts.into()).map(ExOutcome::from)
     )
 }
@@ -238,6 +242,7 @@ fn remove_at_rule_nif(
     respond!(
         env,
         atoms::remove_at_rule_nif(),
+        [source, name, matching.as_deref().unwrap_or("")],
         at_rule::remove_at_rule(&source, &name, matching.as_deref(), opts.into())
             .map(ExOutcome::from)
     )
@@ -255,6 +260,12 @@ fn ensure_at_rule_block_nif(
     respond!(
         env,
         atoms::ensure_at_rule_block_nif(),
+        [
+            source,
+            name,
+            matching.as_deref().unwrap_or(""),
+            declarations
+        ],
         at_rule::ensure_at_rule_block(
             &source,
             &name,
@@ -278,6 +289,12 @@ fn ensure_at_rule_declarations_nif(
     respond!(
         env,
         atoms::ensure_at_rule_declarations_nif(),
+        [
+            source,
+            name,
+            matching.as_deref().unwrap_or(""),
+            declarations
+        ],
         at_rule::ensure_at_rule_declarations(
             &source,
             &name,
@@ -301,6 +318,12 @@ fn remove_at_rule_declarations_nif(
     respond!(
         env,
         atoms::remove_at_rule_declarations_nif(),
+        [
+            source,
+            name,
+            matching.as_deref().unwrap_or(""),
+            declarations
+        ],
         at_rule::remove_at_rule_declarations(
             &source,
             &name,
@@ -317,6 +340,7 @@ fn has_at_rule_nif(env: Env, source: String, line: String, opts: ExParseOpts) ->
     respond!(
         env,
         atoms::has_at_rule_nif(),
+        [source, line],
         at_rule::has_at_rule(&source, &line, opts.into())
     )
 }
@@ -332,6 +356,7 @@ fn add_import_nif(
     respond!(
         env,
         atoms::add_import_nif(),
+        [source, url, media.as_deref().unwrap_or("")],
         at_rule::add_import(&source, &url, media.as_deref(), opts.into()).map(ExOutcome::from)
     )
 }
@@ -341,6 +366,7 @@ fn remove_import_nif(env: Env, source: String, url: String, opts: ExParseOpts) -
     respond!(
         env,
         atoms::remove_import_nif(),
+        [source, url],
         at_rule::remove_import(&source, &url, opts.into()).map(ExOutcome::from)
     )
 }
@@ -360,6 +386,7 @@ fn ensure_rule_nif(
     respond!(
         env,
         atoms::ensure_rule_nif(),
+        [source, selector, declarations],
         rule::ensure_rule_with(&source, &selector, &declarations, opts.into()).map(ExOutcome::from)
     )
 }
@@ -374,6 +401,7 @@ fn remove_rule_nif(
     respond!(
         env,
         atoms::remove_rule_nif(),
+        [source, selector],
         rule::remove_rule(&source, &selector, opts.into()).map(ExOutcome::from)
     )
 }
@@ -389,6 +417,7 @@ fn replace_rule_body_nif(
     respond!(
         env,
         atoms::replace_rule_body_nif(),
+        [source, selector, declarations],
         rule::replace_rule_body(&source, &selector, &declarations, opts.into())
             .map(ExOutcome::from)
     )
@@ -405,6 +434,7 @@ fn append_raw_to_rule_nif(
     respond!(
         env,
         atoms::append_raw_to_rule_nif(),
+        [source, selector, raw],
         rule::append_raw_to_rule(&source, &selector, &raw, opts.into()).map(ExOutcome::from)
     )
 }
@@ -414,6 +444,7 @@ fn has_rule_nif(env: Env, source: String, selector: String, opts: ExParseOpts) -
     respond!(
         env,
         atoms::has_rule_nif(),
+        [source, selector],
         rule::has_rule(&source, &selector, opts.into())
     )
 }
@@ -423,6 +454,7 @@ fn list_selectors_nif(env: Env, source: String, opts: ExParseOpts) -> NifResult<
     respond!(
         env,
         atoms::list_selectors_nif(),
+        [source],
         rule::list_selectors(&source, opts.into())
     )
 }
@@ -450,6 +482,7 @@ fn set_declaration_nif(
     respond!(
         env,
         atoms::set_declaration_nif(),
+        [source, selector, property, value],
         declaration::set_declaration(&source, &selector, &property, &value, set, opts.into())
             .map(ExOutcome::from)
     )
@@ -466,6 +499,7 @@ fn remove_declaration_nif(
     respond!(
         env,
         atoms::remove_declaration_nif(),
+        [source, selector, property],
         declaration::remove_declaration(&source, &selector, &property, opts.into())
             .map(ExOutcome::from)
     )
@@ -482,6 +516,7 @@ fn get_declaration_nif(
     respond!(
         env,
         atoms::get_declaration_nif(),
+        [source, selector, property],
         declaration::get_declaration(&source, &selector, &property, opts.into())
     )
 }
@@ -497,6 +532,7 @@ fn has_declaration_nif(
     respond!(
         env,
         atoms::has_declaration_nif(),
+        [source, selector, property],
         declaration::has_declaration(&source, &selector, &property, opts.into())
     )
 }
@@ -511,6 +547,7 @@ fn get_rule_declarations_nif(
     respond!(
         env,
         atoms::get_rule_declarations_nif(),
+        [source, selector],
         declaration::get_rule_declarations(&source, &selector, opts.into())
     )
 }
@@ -526,6 +563,7 @@ fn add_vendor_prefixes_nif(
     respond!(
         env,
         atoms::add_vendor_prefixes_nif(),
+        [source, property, prefixes.concat()],
         declaration::add_vendor_prefixes(&source, &property, &prefixes, opts.into())
             .map(ExOutcome::from)
     )
@@ -540,6 +578,7 @@ fn sort_properties_nif(env: Env, source: String, opts: ExParseOpts) -> NifResult
     respond!(
         env,
         atoms::sort_properties_nif(),
+        [source],
         tidy::sort_properties(&source, opts.into()).map(ExOutcome::from)
     )
 }
@@ -555,6 +594,7 @@ fn remove_duplicates_nif(
     respond!(
         env,
         atoms::remove_duplicates_nif(),
+        [source],
         tidy::remove_duplicates(
             &source,
             DedupeOptions {
@@ -576,26 +616,25 @@ fn analyze_nif(env: Env, source: String, opts: ExParseOpts) -> NifResult<Term> {
     respond!(
         env,
         atoms::analyze_nif(),
+        [source],
         analyze::analyze(&source, opts.into()).map(ExAnalysis::from)
     )
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
 fn validate_nif(env: Env, source: String, opts: ExParseOpts) -> NifResult<Term> {
-    respond_validation(
-        env,
-        atoms::validate_nif(),
-        analyze::validate(&source, opts.into()),
-    )
+    let validation = with_stack(needed(&source), || analyze::validate(&source, opts.into()))
+        .unwrap_or_else(|e| analyze::Validation::refused(e.to_string()));
+    respond_validation(env, atoms::validate_nif(), validation)
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
 fn validate_block_nif(env: Env, body: String, opts: ExParseOpts) -> NifResult<Term> {
-    respond_validation(
-        env,
-        atoms::validate_block_nif(),
-        analyze::validate_block(&body, opts.into()),
-    )
+    let validation = with_stack(needed(&body), || {
+        analyze::validate_block(&body, opts.into())
+    })
+    .unwrap_or_else(|e| analyze::Validation::refused(e.to_string()));
+    respond_validation(env, atoms::validate_block_nif(), validation)
 }
 
 /// `{:ok | :error, fun, %IgniterCss.Validation{}}`: the details either way.
@@ -617,6 +656,7 @@ fn extract_colors_nif(env: Env, source: String, opts: ExParseOpts) -> NifResult<
     respond!(
         env,
         atoms::extract_colors_nif(),
+        [source],
         analyze::extract_colors(&source, opts.into())
     )
 }
@@ -626,6 +666,7 @@ fn extract_media_queries_nif(env: Env, source: String, opts: ExParseOpts) -> Nif
     respond!(
         env,
         atoms::extract_media_queries_nif(),
+        [source],
         analyze::extract_media_queries(&source, opts.into())
     )
 }
@@ -635,6 +676,7 @@ fn extract_animations_nif(env: Env, source: String, opts: ExParseOpts) -> NifRes
     respond!(
         env,
         atoms::extract_animations_nif(),
+        [source],
         analyze::extract_animations(&source, opts.into()).map(|list| {
             list.into_iter()
                 .map(|a| ExAnimation {
@@ -656,6 +698,7 @@ fn minify_nif(env: Env, source: String, opts: ExParseOpts) -> NifResult<Term> {
     respond!(
         env,
         atoms::minify_nif(),
+        [source],
         transform::minify(&source, opts.into())
     )
 }
@@ -665,6 +708,7 @@ fn beautify_nif(env: Env, source: String, opts: ExParseOpts) -> NifResult<Term> 
     respond!(
         env,
         atoms::beautify_nif(),
+        [source],
         transform::beautify(&source, opts.into())
     )
 }
@@ -674,6 +718,7 @@ fn merge_stylesheets_nif(env: Env, sources: Vec<String>, opts: ExParseOpts) -> N
     respond!(
         env,
         atoms::merge_stylesheets_nif(),
+        [sources.concat()],
         transform::merge_stylesheets(&sources, opts.into())
     )
 }
@@ -689,6 +734,7 @@ fn get_at_rules_nif(
     respond!(
         env,
         atoms::get_at_rules_nif(),
+        [source, name, matching.as_deref().unwrap_or("")],
         analyze::get_at_rules(&source, &name, matching.as_deref(), opts.into())
             .map(|list| list.into_iter().map(ExAtRule::from).collect::<Vec<_>>())
     )
@@ -699,6 +745,7 @@ fn list_at_rules_nif(env: Env, source: String, opts: ExParseOpts) -> NifResult<T
     respond!(
         env,
         atoms::list_at_rules_nif(),
+        [source],
         analyze::list_at_rules(&source, opts.into())
             .map(|list| list.into_iter().map(ExAtRule::from).collect::<Vec<_>>())
     )
@@ -714,6 +761,7 @@ fn remove_at_rules_nif(
     respond!(
         env,
         atoms::remove_at_rules_nif(),
+        [source, texts.concat()],
         at_rule::remove_at_rules(&source, &texts, opts.into()).map(ExOutcome::from)
     )
 }
