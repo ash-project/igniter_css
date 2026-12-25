@@ -1308,7 +1308,9 @@ pub fn misread_rules(ctx: &ParseCtx, limit: usize) -> Vec<(Statement, usize)> {
             if !semicolon && block.is_some() {
                 return None;
             }
-            let read = statement(&rule, limit);
+            // What follows its `{` is another statement's, and only the first
+            // unread token before it matters.
+            let read = statement(&rule, block.map_or(limit, |at| at.min(limit)));
             if read.unread.is_some_and(|at| at < read.end) {
                 return None;
             }
