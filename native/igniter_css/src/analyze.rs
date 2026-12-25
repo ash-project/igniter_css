@@ -9,11 +9,11 @@
 use crate::ctx::{ParseCtx, ParseError, ParseOptions};
 use crate::error::Result;
 use crate::locate::{
-    all_comments, at_rule_body, at_rule_ended_by_its_block, closing_brace, declaration_lists,
-    declarations_in_block, find_all_at_rules, find_all_rules, find_at_rules_named,
-    find_every_at_rule, find_top_level_rules, in_free_form_value, is_stray_semicolon,
-    misplaced_at_rules, misread_rules, opening_brace, statement_before, AtRuleRef, DeclRef,
-    Statement, StatementKind,
+    all_comments, at_rule_body, closing_brace, declaration_lists, declarations_in_block,
+    find_all_at_rules, find_all_rules, find_at_rules_named, find_every_at_rule,
+    find_top_level_rules, in_free_form_value, is_style_query_name, misplaced_at_rules,
+    misread_rules, opening_brace, statement_before, statements_ended_by_their_block,
+    unclosed_import_option, AtRuleRef, DeclRef, Statement, StatementKind,
 };
 use crate::ops::at_rule::normalize_target_needle;
 use crate::ops::query;
@@ -725,13 +725,11 @@ impl Validation {
     }
 }
 
-/// A stylesheet parsed as CSS Syntax reads an at-rule written last in a block
-/// with no block of its own and no `;`, `.a { @apply p-4 }`: ended by the `}`
-/// that closes the block. Biome 0.5.8 reads that `}`, and what follows up to a
-/// `;` or a `{`, into the at-rule's prelude (see `at_rule_ended_by_its_block`),
-/// so the text is parsed again with a `;` before the `}`, which CSS Syntax
-/// reads the same way. One at a time, in source order: until then, a parse
-/// misreads everything after the first one.
+/// A stylesheet parsed as CSS Syntax reads the last statement in a block with no
+/// `;`, `.a { @apply p-4 }` or `.a { --x: a:b }`: ended by the `}` that closes
+/// the block. Biome 0.7.3 wants the `;` (see `statements_ended_by_their_block`),
+/// so the text is parsed again with one before each such `}`, which CSS Syntax
+/// reads the same way.
 struct Reading {
     /// The parse errors are read from.
     ctx: ParseCtx,
@@ -750,17 +748,29 @@ impl Reading {
         let bom = if ctx.has_bom() { crate::ctx::BOM } else { "" };
         let mut inserted: Vec<usize> = Vec::new();
         // Each `}` gets one `;` at most, so this ends.
-        while let Some(at) =
-            at_rule_ended_by_its_block(&ctx).filter(|&at| !inserted.iter().any(|&q| q + 1 == at))
-        {
-            let text = format!("{bom}{};{}", &ctx.source()[..at], &ctx.source()[at..]);
+        loop {
+            let mut ends = statements_ended_by_their_block(&ctx);
+            ends.retain(|at| !inserted.iter().any(|q| q + 1 == *at));
+            ends.sort_unstable();
+            ends.dedup();
+            if ends.is_empty() {
+                break;
+            }
+            let mut text = String::from(bom);
+            let mut done = 0;
+            for &at in &ends {
+                text.push_str(&ctx.source()[done..at]);
+                text.push(';');
+                done = at;
+            }
+            text.push_str(&ctx.source()[done..]);
             let Ok(next) = ParseCtx::try_new(&text, options) else {
                 break;
             };
-            for q in inserted.iter_mut().filter(|q| **q >= at) {
-                *q += 1;
+            for q in &mut inserted {
+                *q += ends.iter().filter(|&&at| at <= *q).count();
             }
-            inserted.push(at);
+            inserted.extend(ends.iter().enumerate().map(|(k, at)| at + k));
             inserted.sort_unstable();
             ctx = next;
         }
@@ -806,9 +816,16 @@ fn errors(ctx: &ParseCtx) -> Vec<ParseError> {
         .errors()
         .into_iter()
         .filter(|e| {
-            !in_free_form_value(ctx, e.start, e.end) && !is_stray_semicolon(ctx, e.start, e.end)
+            !in_free_form_value(ctx, e.start, e.end) && !is_style_query_name(ctx, e.start, e.end)
         })
         .collect();
+    if let Some((start, end)) = unclosed_import_option(ctx) {
+        errors.push(ParseError {
+            message: "an option of an `@import` before this is not closed".into(),
+            start,
+            end,
+        });
+    }
     errors.extend(
         misplaced_at_rules(ctx)
             .into_iter()
@@ -891,10 +908,10 @@ fn unfinished(source: &str, statement: &Statement) -> ParseError {
 /// raised no errors. The round-trip half is the one that actually matters for
 /// safety -- it is what every codemod checks before touching a file.
 ///
-/// The errors are the parser's, less the ones Biome 0.5.8 raises against valid
-/// CSS (see `in_free_form_value`, `is_stray_semicolon` and `Reading`), plus an
-/// `@import`, `@charset` or `@namespace` written inside a block, which it does
-/// not raise.
+/// The errors are the parser's, less the ones Biome 0.7.3 raises against valid
+/// CSS (see `in_free_form_value`, `is_style_query_name` and `Reading`), plus two
+/// it does not raise: an `@import`, `@charset` or `@namespace` written inside a
+/// block, and an `@import` option left open.
 pub fn validate(source: &str, options: ParseOptions) -> Validation {
     if let Err(e) = crate::ctx::check_nesting(source) {
         return Validation::refused(e.to_string());
@@ -1421,23 +1438,31 @@ mod tests {
         assert_eq!((v.errors[0].column, v.errors[0].offset), (24, 25));
     }
 
-    // Biome 0.5.8 refuses a `:` in a value; a custom property's value may hold
-    // one, and Bootstrap 3 ships `progid:` filters.
+    // A custom property's value may hold a `:`, and Bootstrap 3 ships `progid:`
+    // filters. Biome 0.7.3 takes the filters by their standard names only:
+    // `_filter`, for Internet Explorer 6, still trips it.
     #[test]
     fn a_colon_in_a_free_form_value_is_valid() {
-        for src in [
-            ".a { --x: a:b; }",
-            ".a { --x: [a:b]; }",
-            ".a { --x: a:b !important; }",
-            ".a { filter: progid:DXImageTransform.Microsoft.gradient(startColorstr='#80000000'); }",
-            ".a { -ms-filter: PROGID:DXImageTransform.Microsoft.Alpha(Opacity=80); }",
+        for (src, trips) in [
+            (".a { --x: a:b; }", true),
+            (".a { --x: [a:b]; }", true),
+            (".a { --x: a:b !important; }", true),
+            (
+                ".a { filter: progid:DXImageTransform.Microsoft.gradient(startColorstr='#80000000'); }",
+                false,
+            ),
+            (
+                ".a { -ms-filter: PROGID:DXImageTransform.Microsoft.Alpha(Opacity=80); }",
+                false,
+            ),
+            (
+                ".a { _filter: progid:DXImageTransform.Microsoft.Alpha(Opacity=80); }",
+                true,
+            ),
         ] {
             let v = validate(src, opts());
             assert!(v.valid, "{src}: {:?}", v.errors);
-            assert!(
-                v.diagnostics > 0,
-                "{src} no longer trips the parser; drop the exemption"
-            );
+            assert_eq!(v.diagnostics > 0, trips, "{src}");
         }
     }
 
@@ -1733,7 +1758,7 @@ mod tests {
     }
 
     // CSS Syntax ends an at-rule with no block at the `}` of the block it is
-    // written in; Biome 0.5.8 reads that `}`, and what follows, into its prelude.
+    // written in; Biome 0.7.3 wants a `;` there.
     #[test]
     fn an_at_rule_last_in_a_block_needs_no_semicolon() {
         for src in [
@@ -1819,5 +1844,26 @@ mod tests {
     fn tailwind_v4_validates() {
         let src = "@import \"tailwindcss\";\n@theme {\n  --color-x: red;\n}\n@utility tab-4 {\n  tab-size: 4;\n}\n";
         assert!(validate(src, opts()).valid);
+    }
+
+    #[test]
+    fn the_last_statement_in_a_block_needs_no_semicolon() {
+        for src in [
+            ".a { @apply p-4 }",
+            ".a { --x: a:b }",
+            ".a { .b { @apply p-4 } --x: a:b }\n.c { @foo bar }",
+            "@container style(--x) { .a { gap: 1px; } }",
+            "@utility p-1.5 { gap: 1px }",
+        ] {
+            let v = validate(src, opts());
+            assert!(v.valid, "{src}: {:?}", v.errors);
+        }
+        assert!(!validate("@container style() { .a { gap: 1px; } }", opts()).valid);
+    }
+
+    #[test]
+    fn an_import_option_left_open_is_invalid() {
+        let src = "@import \"x\" source(none;\n.a { color: red; }\n.b { width: calc(1px); }";
+        assert!(!validate(src, opts()).valid);
     }
 }

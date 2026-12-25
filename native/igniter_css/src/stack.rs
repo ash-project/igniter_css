@@ -19,8 +19,8 @@ use crate::error::{CssError, Result};
 /// Room for the call itself, whatever the text.
 const BASE: usize = 2 * 1024 * 1024;
 
-/// Room for one open bracket. The costliest one measured, a nested `:is(`,
-/// takes about 2.5 KiB in a release build.
+/// Room for one open bracket. The costliest one measured on Biome 0.7.3, a
+/// nested `@variant a:b {`, takes about 2.5 KiB in a release build.
 const PER_BRACKET: usize = 8 * 1024;
 
 /// Room for one link of a chain (`a > b`, `1 + 2`, `(a) and (b)`). The

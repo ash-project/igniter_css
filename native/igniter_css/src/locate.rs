@@ -12,7 +12,7 @@
 //!   * more than one match is `MatchResult::Ambiguous` -- we error, we do not
 //!     pick one, because guessing produces surprising diffs.
 
-use crate::ctx::ParseCtx;
+use crate::ctx::{skipped_pieces, ParseCtx};
 use biome_css_syntax::{CssSyntaxKind, CssSyntaxNode, CssSyntaxToken};
 use biome_rowan::{Direction, SyntaxKind, TextRange, TextSize};
 
@@ -153,6 +153,50 @@ fn range_to_pair(range: TextRange) -> (usize, usize) {
 /// trivia. `text_range()` would include the comment sitting above it.
 fn trimmed(node: &CssSyntaxNode) -> (usize, usize) {
     range_to_pair(node.text_trimmed_range())
+}
+
+/// A run of source that is not whitespace or a comment: a token, or a piece of
+/// source Biome skipped on its way to one (see [`skipped_pieces`]).
+pub struct Lexeme<'a> {
+    /// As written.
+    pub text: &'a str,
+    pub start: usize,
+    pub end: usize,
+    /// The token, or `None` for a skipped piece.
+    pub token: Option<CssSyntaxToken>,
+}
+
+impl Lexeme<'_> {
+    pub fn kind(&self) -> Option<CssSyntaxKind> {
+        self.token.as_ref().map(|t| t.kind())
+    }
+}
+
+/// Everything written in `node`, in source order. What prints a stylesheet, or
+/// compares two, has to go through here: the tokens alone miss the
+/// `source(none)` of an `@import`.
+pub fn lexemes<'a>(
+    ctx: &'a ParseCtx,
+    node: &CssSyntaxNode,
+) -> impl Iterator<Item = Lexeme<'a>> + use<'a> {
+    node.descendants_tokens(Direction::Next)
+        .flat_map(move |token| {
+            let mut found: Vec<Lexeme> = skipped_pieces(&token)
+                .map(|piece| lexeme(ctx, piece.text_range(), None))
+                .collect();
+            found.push(lexeme(ctx, token.text_trimmed_range(), Some(token)));
+            found
+        })
+}
+
+fn lexeme(ctx: &ParseCtx, range: TextRange, token: Option<CssSyntaxToken>) -> Lexeme<'_> {
+    let (start, end) = range_to_pair(range);
+    Lexeme {
+        text: ctx.text(range),
+        start,
+        end,
+        token,
+    }
 }
 
 /// A child node that opens with `{`. Kind-agnostic on purpose: CSS has a dozen
@@ -410,9 +454,21 @@ fn at_rule_ref_from(node: &CssSyntaxNode, ctx: &ParseCtx) -> Option<AtRuleRef> {
     // `CSS_AT_RULE` is `AT` + one inner node that carries the name and body.
     let inner = node.children().next()?;
     let name_token = inner.first_token()?;
-    let name = name_token.text_trimmed().trim().to_lowercase();
+    let name = ctx
+        .text(name_token.text_trimmed_range())
+        .trim()
+        .to_lowercase();
 
     let (start, end) = trimmed(node);
+    // The options of an `@import` with no `;` hang on whatever comes next.
+    let skipped: Vec<_> = node
+        .last_token()
+        .and_then(|t| t.next_token())
+        .iter()
+        .flat_map(skipped_pieces)
+        .map(|piece| lexeme(ctx, piece.text_range(), None))
+        .collect();
+    let end = skipped.last().map_or(end, |l| l.end);
     let name_end = usize::from(name_token.text_trimmed_range().end());
 
     let block = block_child(&inner);
@@ -428,17 +484,14 @@ fn at_rule_ref_from(node: &CssSyntaxNode, ctx: &ParseCtx) -> Option<AtRuleRef> {
     // Prelude runs from just past the name to the `{` or the trailing `;`.
     let prelude_end = match &block {
         Some(b) => usize::from(b.text_trimmed_range().start()),
-        None => {
-            let semi = inner
-                .children_with_tokens()
-                .filter_map(|e| e.into_token())
-                .filter(|t| t.kind() == CssSyntaxKind::SEMICOLON)
-                .last();
-            match semi {
-                Some(t) => usize::from(t.text_trimmed_range().start()),
-                None => end,
+        // Wherever it hangs: the `;` of `@custom-variant x (&:hover);` belongs
+        // to the node of what is in the parentheses.
+        None => match inner.last_token() {
+            Some(t) if t.kind() == CssSyntaxKind::SEMICOLON => {
+                usize::from(t.text_trimmed_range().start())
             }
-        }
+            _ => end,
+        },
     };
     let prelude = ctx
         .source()
@@ -453,11 +506,11 @@ fn at_rule_ref_from(node: &CssSyntaxNode, ctx: &ParseCtx) -> Option<AtRuleRef> {
     // `take_while`, not `filter`: tokens come in document order, so stopping at
     // the prelude's end keeps this proportional to the prelude rather than to
     // the whole subtree -- which for an outer at-rule is the entire file.
-    let prelude_norm = inner
-        .descendants_tokens(Direction::Next)
-        .take_while(|t| usize::from(t.text_trimmed_range().start()) < prelude_end)
-        .filter(|t| usize::from(t.text_trimmed_range().start()) >= name_end)
-        .map(|t| t.text_trimmed().to_string())
+    let prelude_norm = lexemes(ctx, &inner)
+        .chain(skipped)
+        .take_while(|l| l.start < prelude_end)
+        .filter(|l| l.start >= name_end)
+        .map(|l| l.text)
         .collect::<Vec<_>>()
         .join(" ");
 
@@ -564,7 +617,10 @@ fn stray_at_rule_ref(ctx: &ParseCtx, at: &CssSyntaxToken) -> Option<AtRuleRef> {
     let prelude_end = prelude_end.unwrap_or(end);
     Some(AtRuleRef {
         node: at.parent()?,
-        name: name_token.text_trimmed().trim().to_lowercase(),
+        name: ctx
+            .text(name_token.text_trimmed_range())
+            .trim()
+            .to_lowercase(),
         prelude: ctx
             .source()
             .get(name_end..prelude_end.max(name_end))
@@ -649,13 +705,11 @@ fn decl_ref_from(node: &CssSyntaxNode, ctx: &ParseCtx) -> Option<DeclRef> {
     })
 }
 
-/// Children of the root `CSS_RULE_LIST`, in source order.
+/// Items of the root's list, in source order. The list is the root's one child
+/// node whatever its kind, which is `CSS_BOGUS` when an item in it is not one a
+/// stylesheet takes.
 pub fn top_level_nodes(ctx: &ParseCtx) -> Vec<CssSyntaxNode> {
-    ctx.syntax()
-        .children()
-        .filter(|c| c.kind() == CssSyntaxKind::CSS_RULE_LIST)
-        .flat_map(|l| l.children())
-        .collect()
+    ctx.syntax().children().flat_map(|l| l.children()).collect()
 }
 
 pub fn find_top_level_rules(ctx: &ParseCtx) -> Vec<RuleRef> {
@@ -991,7 +1045,7 @@ fn covering_node(ctx: &ParseCtx, start: usize, end: usize) -> Option<CssSyntaxNo
     let start = u32::try_from(start).ok()?;
     let end = u32::try_from(end).ok()?;
     let range = TextRange::new(start.into(), end.into());
-    if !ctx.syntax().text_range().contains_range(range) {
+    if !ctx.syntax().text_range_with_trivia().contains_range(range) {
         return None;
     }
     match ctx.syntax().covering_element(range) {
@@ -1008,7 +1062,7 @@ fn is_open_string(ctx: &ParseCtx, start: usize, end: usize) -> bool {
         return false;
     };
     let range = TextRange::new(start.into(), end.into());
-    if !ctx.syntax().text_range().contains_range(range) {
+    if !ctx.syntax().text_range_with_trivia().contains_range(range) {
         return false;
     }
     match ctx.syntax().covering_element(range) {
@@ -1022,14 +1076,14 @@ fn is_open_string(ctx: &ParseCtx, start: usize, end: usize) -> bool {
 }
 
 /// Is `start..end` inside a declaration value whose grammar is any run of
-/// tokens, where Biome 0.5.8 raises an error the specification does not?
+/// tokens, where Biome 0.7.3 raises an error the specification does not?
 ///
 /// * A custom property's value, `--x: a:b`: CSS Custom Properties takes any
 ///   tokens there, a `:` included. Biome reads it as an ordinary value and
 ///   refuses the colon.
-/// * A legacy `progid:` filter, `filter: progid:DXImageTransform…(…)`, which old
-///   Internet Explorer read and vendored stylesheets such as Bootstrap 3 still
-///   carry.
+/// * A legacy `progid:` filter, `progid:DXImageTransform…(…)`, which old Internet
+///   Explorer read and vendored stylesheets such as Bootstrap 3 still carry.
+///   Biome takes one in `filter` and `-ms-filter`, and refuses it in `_filter`.
 ///
 /// Only while every `(`, `[` and `{` in the value is closed inside it. The
 /// specification reads an open one to its match, braces included, so it
@@ -1100,64 +1154,106 @@ fn brackets_close(tokens: &[biome_rowan::SyntaxToken<biome_css_syntax::CssLangua
     open.is_empty()
 }
 
-/// Is `start..end` a `;` the parser refused as an item of a block?
+/// Byte offsets of the `}`s that end a statement CSS Syntax takes without a `;`
+/// and Biome does not, each being the last in its block:
 ///
-/// CSS Syntax skips a `;` among a block's contents however many stand
-/// together. Biome 0.5.8 takes one empty declaration (`a;;`) and raises an
-/// error on the next (`a;;;`).
-pub fn is_stray_semicolon(ctx: &ParseCtx, start: usize, end: usize) -> bool {
-    let Some(node) = covering_node(ctx, start, end) else {
-        return false;
-    };
-    let in_block = node.parent().is_some_and(|p| {
-        matches!(
-            p.kind(),
-            CssSyntaxKind::CSS_DECLARATION_OR_RULE_LIST
-                | CssSyntaxKind::CSS_DECLARATION_LIST
-                | CssSyntaxKind::CSS_DECLARATION_OR_AT_RULE_LIST
-        )
-    });
-    node.kind().is_bogus()
-        && in_block
-        && node
-            .descendants_tokens(Direction::Next)
-            .all(|t| t.kind() == CssSyntaxKind::SEMICOLON)
+/// * an at-rule with no block of its own, `.a { @apply p-4 }`, which Biome
+///   reads right but calls unfinished;
+/// * a custom property with a `:` in its value, `.a { --x: a:b }`, which Biome
+///   reads as a rule with the selector `--x:a:b` when no `;` follows it.
+///
+/// Only for a `}` outside every bracket: in `@apply foo(a }` it is part of the
+/// `(`'s block, and the at-rule runs on past it. An at-rule whose grammar is
+/// CSS's own, `@media print`, still needs what it lacks. What a prelude says,
+/// `@apply p-4 gap: 1px` included, is the at-rule's to check.
+pub fn statements_ended_by_their_block(ctx: &ParseCtx) -> Vec<usize> {
+    ctx.syntax()
+        .descendants()
+        .filter(|n| match n.kind() {
+            CssSyntaxKind::CSS_AT_RULE => {
+                is_statement(n) && n.children().next().is_some_and(|at| takes_any_prelude(&at))
+            }
+            CssSyntaxKind::CSS_NESTED_QUALIFIED_RULE => {
+                block_child(n).is_none() && starts_as_custom_property(n)
+            }
+            _ => false,
+        })
+        .filter_map(|n| {
+            let close = n
+                .last_token()
+                .filter(|t| t.kind() != CssSyntaxKind::SEMICOLON)?
+                .next_token()
+                .filter(|t| t.kind() == CssSyntaxKind::R_CURLY)?;
+            let tokens: Vec<_> = n.descendants_tokens(Direction::Next).collect();
+            brackets_close(&tokens).then(|| usize::from(close.text_trimmed_range().start()))
+        })
+        .collect()
 }
 
-/// Byte offset of the first `}` Biome read into an at-rule's prelude where CSS
-/// Syntax ends the at-rule with it: one written last in a block, with no block
-/// of its own and no `;`, such as `.a { @apply p-4 }`. That `}` closes the
-/// block the at-rule is in; Biome 0.5.8 reads on to the next `;` or `{`, and
-/// misreads everything up to there.
-///
-/// Only for a `}` outside every bracket in the prelude: in `@apply foo(a }` it
-/// is part of the `(`'s block, and the at-rule runs on past it. What the
-/// prelude says, `@apply p-4 gap: 1px` included, is the at-rule's to check.
-pub fn at_rule_ended_by_its_block(ctx: &ParseCtx) -> Option<usize> {
-    let prelude = ctx
+/// Is this an at-rule with no block, of a kind that needs none: one Biome does
+/// not know, or one of Tailwind's?
+fn takes_any_prelude(at: &CssSyntaxNode) -> bool {
+    matches!(
+        at.kind(),
+        CssSyntaxKind::CSS_UNKNOWN_VALUE_AT_RULE
+            | CssSyntaxKind::TW_APPLY_AT_RULE
+            | CssSyntaxKind::TW_CONFIG_AT_RULE
+            | CssSyntaxKind::TW_CUSTOM_VARIANT_AT_RULE
+            | CssSyntaxKind::TW_PLUGIN_AT_RULE
+            | CssSyntaxKind::TW_REFERENCE_AT_RULE
+            | CssSyntaxKind::TW_SLOT_AT_RULE
+            | CssSyntaxKind::TW_SOURCE_AT_RULE
+    ) && block_child(at).is_none()
+}
+
+/// Does `node` start `--name:`? CSS Syntax reads that as a declaration whatever
+/// follows, never as a selector.
+fn starts_as_custom_property(node: &CssSyntaxNode) -> bool {
+    node.first_token().is_some_and(|name| {
+        name.text_trimmed().starts_with("--")
+            && name
+                .next_token()
+                .is_some_and(|t| t.kind() == CssSyntaxKind::COLON)
+    })
+}
+
+/// Is `start..end` the name in a style query that asks only whether a custom
+/// property is set, `@container style(--x)`? CSS Conditional Rules takes the
+/// name alone; Biome 0.7.3 wants a `:` and a value after it.
+pub fn is_style_query_name(ctx: &ParseCtx, start: usize, end: usize) -> bool {
+    let Ok(at) = u32::try_from(start) else {
+        return false;
+    };
+    let Some(name) = ctx
         .syntax()
-        .descendants()
-        .filter(|n| n.kind() == CssSyntaxKind::CSS_UNKNOWN_AT_RULE_COMPONENT_LIST)
-        .find(|n| {
-            n.children_with_tokens()
-                .any(|e| e.kind() == CssSyntaxKind::R_CURLY)
-        })?;
-    prelude
-        .parent()?
-        .parent()
-        .filter(|n| n.kind() == CssSyntaxKind::CSS_AT_RULE && is_statement(n))?;
-    let tokens: Vec<_> = prelude.descendants_tokens(Direction::Next).collect();
-    let close = tokens
-        .iter()
-        .position(|t| t.kind() == CssSyntaxKind::R_CURLY)?;
-    (brackets_close(&tokens[..close]) && tokens[close].parent().as_ref() == Some(&prelude))
-        .then(|| usize::from(tokens[close].text_trimmed_range().start()))
+        .token_at_offset(TextSize::from(at))
+        .right_biased()
+    else {
+        return false;
+    };
+    let is = |token: Option<CssSyntaxToken>, kind| token.is_some_and(|t| t.kind() == kind);
+    let open = name.prev_token();
+    range_to_pair(name.text_trimmed_range()) == (start, end)
+        && name.text_trimmed().starts_with("--")
+        && is(name.next_token(), CssSyntaxKind::R_PAREN)
+        && is(open.clone(), CssSyntaxKind::L_PAREN)
+        && is(open.and_then(|t| t.prev_token()), CssSyntaxKind::STYLE_KW)
+}
+
+/// The `;` or brace that shows an option of an `@import`, `source(`, was never
+/// closed: Biome skips everything up to the next `)`, without an error.
+pub fn unclosed_import_option(ctx: &ParseCtx) -> Option<(usize, usize)> {
+    ctx.syntax()
+        .descendants_tokens(Direction::Next)
+        .flat_map(|token| skipped_pieces(&token).collect::<Vec<_>>())
+        .find(|piece| matches!(piece.text(), ";" | "{" | "}"))
+        .map(|piece| range_to_pair(piece.text_range()))
 }
 
 /// At-rules that are valid only at the top level of a stylesheet, written
 /// inside a block instead, as `(name, start, end)`.
 ///
-/// Biome 0.5.8 parses `.a { @import "x.css"; }` without an error, though CSS
+/// Biome 0.7.3 parses `.a { @import "x.css"; }` without an error, though CSS
 /// Cascade and CSS Nesting make it invalid there, and Tailwind refuses to build
 /// a stylesheet that does it.
 pub fn misplaced_at_rules(ctx: &ParseCtx) -> Vec<(String, usize, usize)> {
@@ -1171,10 +1267,9 @@ pub fn misplaced_at_rules(ctx: &ParseCtx) -> Vec<(String, usize, usize)> {
                 _ => return None,
             };
             let at_rule = n.parent()?;
-            let top_level = at_rule.parent().is_some_and(|list| {
-                list.parent()
-                    .is_some_and(|p| p.kind() == CssSyntaxKind::CSS_ROOT)
-            });
+            let top_level = at_rule
+                .parent()
+                .is_some_and(|list| list.parent().is_some_and(|p| p.parent().is_none()));
             if top_level {
                 return None;
             }
@@ -1241,7 +1336,7 @@ fn property_name(rule: &CssSyntaxNode) -> Option<String> {
 }
 
 /// `node`, a statement, read up to `limit`.
-fn statement(node: &CssSyntaxNode, limit: usize) -> Statement {
+fn statement(ctx: &ParseCtx, node: &CssSyntaxNode, limit: usize) -> Statement {
     let kind = match node.kind() {
         CssSyntaxKind::CSS_NESTED_QUALIFIED_RULE | CssSyntaxKind::CSS_QUALIFIED_RULE => {
             StatementKind::Rule {
@@ -1250,7 +1345,7 @@ fn statement(node: &CssSyntaxNode, limit: usize) -> Statement {
         }
         CssSyntaxKind::CSS_AT_RULE => match node.first_token().and_then(|at| at.next_token()) {
             Some(name) if usize::from(name.text_trimmed_range().start()) < limit => {
-                StatementKind::AtRule(name.text_trimmed().to_string())
+                StatementKind::AtRule(ctx.text(name.text_trimmed_range()).to_string())
             }
             _ => StatementKind::Other,
         },
@@ -1310,7 +1405,7 @@ pub fn misread_rules(ctx: &ParseCtx, limit: usize) -> Vec<(Statement, usize)> {
             }
             // What follows its `{` is another statement's, and only the first
             // unread token before it matters.
-            let read = statement(&rule, block.map_or(limit, |at| at.min(limit)));
+            let read = statement(ctx, &rule, block.map_or(limit, |at| at.min(limit)));
             if read.unread.is_some_and(|at| at < read.end) {
                 return None;
             }
@@ -1327,7 +1422,7 @@ pub fn misread_rules(ctx: &ParseCtx, limit: usize) -> Vec<(Statement, usize)> {
 /// an at-rule's prelude instead.
 pub fn opening_brace(ctx: &ParseCtx, at: usize) -> Option<usize> {
     let offset = TextSize::from(u32::try_from(at).ok()?);
-    if !ctx.syntax().text_range().contains(offset) {
+    if !ctx.syntax().text_range_with_trivia().contains(offset) {
         return None;
     }
     let close = ctx.syntax().token_at_offset(offset).right_biased()?;
@@ -1346,7 +1441,7 @@ pub fn opening_brace(ctx: &ParseCtx, at: usize) -> Option<usize> {
 /// `limit`, read up to `limit`.
 pub fn statement_before(ctx: &ParseCtx, limit: usize) -> Option<Statement> {
     let offset = TextSize::from(u32::try_from(limit.checked_sub(1)?).ok()?);
-    if !ctx.syntax().text_range().contains(offset) {
+    if !ctx.syntax().text_range_with_trivia().contains(offset) {
         return None;
     }
     let mut last = ctx.syntax().token_at_offset(offset).left_biased()?;
@@ -1354,7 +1449,7 @@ pub fn statement_before(ctx: &ParseCtx, limit: usize) -> Option<Statement> {
         last = last.prev_token()?;
     }
     let node = last.ancestors().find(is_statement)?;
-    Some(statement(&node, limit))
+    Some(statement(ctx, &node, limit))
 }
 
 #[cfg(test)]

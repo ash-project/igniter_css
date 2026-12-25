@@ -10,8 +10,9 @@
 //! types, so an upgrade touches two files rather than twenty.
 
 use biome_css_parser::{parse_css, CssParse, CssParserOptions};
-use biome_css_syntax::{CssSyntaxKind, CssSyntaxNode};
+use biome_css_syntax::{CssLanguage, CssSyntaxKind, CssSyntaxNode, CssSyntaxToken};
 use biome_diagnostics::Diagnostic;
+use biome_languages::CssFileSource;
 use biome_rowan::TextRange;
 use std::collections::BTreeMap;
 
@@ -130,7 +131,7 @@ impl ParseOptions {
     }
 
     fn to_biome(self) -> CssParserOptions {
-        let mut o = CssParserOptions::default();
+        let mut o = CssParserOptions::default().allow_tailwind_directives();
         if self.allow_wrong_line_comments {
             o = o.allow_wrong_line_comments();
         }
@@ -143,6 +144,9 @@ impl ParseOptions {
 
 pub struct ParseCtx {
     source: String,
+    /// The text `parse` was made from, when it is not `source` -- see
+    /// [`ParseCtx::new`]. The same length, so an offset is one in both.
+    read_as: Option<String>,
     parse: CssParse,
     newline: Newline,
     indent: String,
@@ -157,6 +161,15 @@ impl ParseCtx {
     /// it here, work on BOM-less text throughout, and re-attach it in
     /// `restore_bom` on the way out. Every offset in this crate is therefore an
     /// offset into the BOM-less source.
+    ///
+    /// Note on Tailwind: Biome has a grammar for each of its at-rules, and what
+    /// that grammar does not take -- `@variant hover:focus { }`, which Tailwind
+    /// 4.3 does -- derails the parse of everything after it. A file with such an
+    /// at-rule is parsed again with the first letter of its name hidden, there
+    /// and in every other at-rule of that name. Biome then reads them as at-rules
+    /// it does not know, whose prelude is any run of tokens, and the rest of the
+    /// file as it should.
+    /// A name is therefore read from `source`, never from its token.
     pub fn new(source: impl Into<String>, options: ParseOptions) -> Self {
         let raw = source.into();
         let has_bom = raw.starts_with(BOM);
@@ -165,12 +178,29 @@ impl ParseCtx {
         } else {
             raw
         };
-        let parse = parse_css(&source, options.to_biome());
+        let read = |text: &str| parse_css(text, CssFileSource::css(), options.to_biome());
+        let mut parse = read(&source);
+        let mut read_as: Option<String> = None;
+        // A name hidden is not refused again, so this ends.
+        loop {
+            let refused = refused_tailwind_names(&parse.syntax());
+            if refused.is_empty() {
+                break;
+            }
+            let text = hide_names(
+                read_as.as_ref().unwrap_or(&source),
+                &parse.syntax(),
+                &refused,
+            );
+            parse = read(&text);
+            read_as = Some(text);
+        }
         let newline = detect_newline(&source);
         let indent = detect_indent(&source);
         let has_final_newline = source.ends_with('\n');
         Self {
             source,
+            read_as,
             parse,
             newline,
             indent,
@@ -236,10 +266,11 @@ impl ParseCtx {
                     .span
                     .map(|r| (usize::from(r.start()), usize::from(r.end())))
                     .unwrap_or((end, end));
+                let (start, end) = (start.min(end), stop.clamp(start.min(end), end));
                 ParseError {
-                    message: d.message.to_string(),
-                    start: start.min(end),
-                    end: stop.clamp(start.min(end), end),
+                    message: self.quoted_as_written(d.message.to_string(), start, end),
+                    start,
+                    end,
                 }
             })
             .collect();
@@ -247,12 +278,22 @@ impl ParseCtx {
         errors
     }
 
+    /// `message`, about `start..end`, quoting that text as the author wrote it
+    /// rather than as it was read.
+    fn quoted_as_written(&self, message: String, start: usize, end: usize) -> String {
+        let read = self.read_as.as_ref().and_then(|text| text.get(start..end));
+        match (read, self.source.get(start..end)) {
+            (Some(read), Some(written)) if read != written => message.replace(read, written),
+            _ => message,
+        }
+    }
+
     /// The parse is lossless by construction, but assert it before we let any
     /// codemod compute offsets against it. If this ever fails, the byte-range
     /// design's foundation is gone and we must refuse to patch rather than
     /// risk destroying the input.
     pub fn round_trips(&self) -> bool {
-        self.parse.syntax().to_string() == self.source
+        self.parse.syntax().to_string() == *self.read_as.as_ref().unwrap_or(&self.source)
     }
 
     pub fn newline(&self) -> Newline {
@@ -294,6 +335,10 @@ impl ParseCtx {
     /// do not count. An unbalanced file cannot be patched safely: text inserted
     /// "at the top level" would land inside somebody's unterminated block, and
     /// a wrong patch is far worse than no patch.
+    ///
+    /// A brace Biome skipped is one an unclosed `@import "x" source(` ran over,
+    /// with the rules around it: what is left does not balance, whatever it
+    /// counts to.
     pub fn braces_are_balanced(&self) -> bool {
         let mut depth = 0i32;
         for token in self
@@ -301,6 +346,9 @@ impl ParseCtx {
             .syntax()
             .descendants_tokens(biome_rowan::Direction::Next)
         {
+            if skipped_pieces(&token).any(|p| matches!(p.text(), "{" | "}")) {
+                return false;
+            }
             match token.kind() {
                 CssSyntaxKind::L_CURLY => depth += 1,
                 CssSyntaxKind::R_CURLY => {
@@ -364,6 +412,108 @@ impl ParseCtx {
             .chars()
             .all(|c| c == ' ' || c == '\t' || c == '\r')
     }
+}
+
+/// The pieces of source before `token` that the parser skipped. Biome has no
+/// node for the options Tailwind adds to an `@import`, `source(none)` or
+/// `prefix(tw)`, and hangs their tokens on the one after them.
+pub fn skipped_pieces(
+    token: &CssSyntaxToken,
+) -> impl Iterator<Item = biome_rowan::SyntaxTriviaPiece<CssLanguage>> {
+    token
+        .leading_trivia()
+        .pieces()
+        .filter(|p| p.kind() == biome_rowan::TriviaPieceKind::Skipped)
+}
+
+/// Is this the name of an at-rule Tailwind adds?
+fn is_tailwind_name(kind: CssSyntaxKind) -> bool {
+    matches!(
+        kind,
+        CssSyntaxKind::THEME_KW
+            | CssSyntaxKind::UTILITY_KW
+            | CssSyntaxKind::VARIANT_KW
+            | CssSyntaxKind::CUSTOM_VARIANT_KW
+            | CssSyntaxKind::APPLY_KW
+            | CssSyntaxKind::SOURCE_KW
+            | CssSyntaxKind::REFERENCE_KW
+            | CssSyntaxKind::CONFIG_KW
+            | CssSyntaxKind::PLUGIN_KW
+            | CssSyntaxKind::SLOT_KW
+    )
+}
+
+/// The names of the Tailwind at-rules Biome stopped reading before their end.
+///
+/// One it read whole ends with its `;` or its block, or was left unfinished at
+/// the `}` of the block it is in or the end of the file.
+fn refused_tailwind_names(root: &CssSyntaxNode) -> Vec<CssSyntaxKind> {
+    let mut names: Vec<_> = root
+        .descendants()
+        .filter(|n| n.kind() == CssSyntaxKind::CSS_AT_RULE)
+        .filter_map(|n| n.children().next())
+        .filter(|at| at.first_token().is_some_and(|t| is_tailwind_name(t.kind())))
+        .filter(|at| {
+            let starts_with_brace = |block: &CssSyntaxNode| {
+                block
+                    .first_token()
+                    .is_some_and(|t| t.kind() == CssSyntaxKind::L_CURLY)
+            };
+            let Some(last) = at.last_token() else {
+                return false;
+            };
+            // A block with no `{` holds what followed the part it refused.
+            let lost = at.children().any(|block| {
+                block.kind() == CssSyntaxKind::CSS_BOGUS_BLOCK
+                    && block.first_token().is_some()
+                    && !starts_with_brace(&block)
+            });
+            let whole = last.kind() == CssSyntaxKind::SEMICOLON
+                || at.children().any(|block| starts_with_brace(&block));
+            let unfinished = last.next_token().is_none_or(|next| {
+                matches!(next.kind(), CssSyntaxKind::R_CURLY | CssSyntaxKind::EOF)
+            });
+            // A class of an `@apply` is one token up to a space or a brace.
+            let cut_short = at.kind() == CssSyntaxKind::TW_APPLY_AT_RULE
+                && at
+                    .descendants_tokens(biome_rowan::Direction::Next)
+                    .any(|t| t.kind() == CssSyntaxKind::IDENT && opens_a_bracket(t.text_trimmed()));
+            let refused = at.kind() == CssSyntaxKind::CSS_BOGUS_AT_RULE;
+            refused || lost || cut_short || !(whole || unfinished)
+        })
+        .filter_map(|at| at.first_token())
+        .map(|name| name.kind())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Does this class name have more brackets opened than closed, as the
+/// `[@media(hover:hover){&:hover` of `[@media(hover:hover){&:hover}]:p-1` does?
+fn opens_a_bracket(class: &str) -> bool {
+    class.matches(['(', '[', '{']).count() > class.matches([')', ']', '}']).count()
+}
+
+/// `source`, whose syntax is `root`, with the first letter of each at-rule name
+/// in `names` hidden.
+fn hide_names(source: &str, root: &CssSyntaxNode, names: &[CssSyntaxKind]) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut done = 0;
+    for at in root
+        .descendants_tokens(biome_rowan::Direction::Next)
+        .filter(|t| t.kind() == CssSyntaxKind::AT)
+    {
+        let Some(name) = at.next_token().filter(|name| names.contains(&name.kind())) else {
+            continue;
+        };
+        let start = usize::from(name.text_trimmed_range().start());
+        out.push_str(&source[done..start]);
+        out.push('_');
+        done = start + 1;
+    }
+    out.push_str(&source[done..]);
+    out
 }
 
 fn detect_newline(source: &str) -> Newline {
@@ -591,5 +741,37 @@ mod tests {
         let ctx = ParseCtx::new("// hi\n.a { color: red; }\n", ParseOptions::strict());
         assert!(ctx.round_trips());
         assert!(ctx.has_errors());
+    }
+
+    // Tailwind 4.3 takes each of these; Biome's grammar for the at-rule does
+    // not, and loses its place in the rest of the file.
+    #[test]
+    fn a_tailwind_at_rule_biome_refuses_does_not_derail_the_file() {
+        for at_rule in [
+            "@variant hover:focus { gap: 1px; }",
+            "@variant hover, focus { gap: 1px; }",
+            "@variant data-[x=y] { gap: 1px; }",
+            "@utility p-1.5 { gap: 1px; }",
+            "@custom-variant dark (&:where(.dark, .dark *));",
+            "@source none;",
+            "@plugin x;",
+            ".b { @apply [@media(any-hover:hover){&:hover}]:p-1; }",
+        ] {
+            let src = format!("@theme {{ --x: red; }}\n{at_rule}\n.z {{ color: red; }}\n");
+            let ctx = ParseCtx::parse_default(src.as_str());
+            assert!(ctx.round_trips(), "{at_rule}");
+            assert!(ctx.braces_are_balanced(), "{at_rule}");
+            assert_eq!(ctx.source(), src);
+            assert_eq!(ctx.errors().len(), 0, "{at_rule}: {:?}", ctx.errors());
+            assert_eq!(crate::locate::top_level_nodes(&ctx).len(), 3, "{at_rule}");
+            let theme = crate::locate::find_at_rules_named(&ctx, "theme");
+            assert_eq!(theme.len(), 1, "{at_rule}");
+        }
+    }
+
+    #[test]
+    fn a_brace_an_unclosed_import_option_ran_over_is_not_balanced() {
+        let ctx = ParseCtx::parse_default("@import \"x\" source(none;\n.a { color: red; }\n");
+        assert!(!ctx.braces_are_balanced());
     }
 }

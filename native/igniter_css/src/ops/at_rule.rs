@@ -1639,4 +1639,13 @@ mod tests {
         assert_eq!(normalize_target_needle("url(\"a.css\")"), "a.css");
         assert_eq!(normalize_target_needle("url(a.css)"), "a.css");
     }
+
+    #[test]
+    fn an_unfinished_import_keeps_its_options() {
+        let src = "@import \"tailwindcss\" source(none)";
+        let ctx = ParseCtx::parse_default(src);
+        let import = find_at_rules_named(&ctx, "import").remove(0);
+        assert_eq!(import.prelude, "\"tailwindcss\" source(none)");
+        assert_eq!((import.start, import.end), (0, src.len()));
+    }
 }

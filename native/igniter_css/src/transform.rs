@@ -14,9 +14,8 @@
 
 use crate::ctx::{ParseCtx, ParseOptions};
 use crate::error::Result;
-use crate::locate::all_comments;
-use biome_css_syntax::CssSyntaxKind;
-use biome_rowan::Direction;
+use crate::locate::{all_comments, lexemes, Lexeme};
+use biome_css_syntax::{CssSyntaxKind, CssSyntaxNode};
 
 /// Did the author leave a blank line in this run of whitespace?
 fn blank_line_in(gap: &str) -> bool {
@@ -42,28 +41,22 @@ pub fn minify(source: &str, options: ParseOptions) -> Result<String> {
     let mut out = String::with_capacity(source.len());
     let mut prev_end: Option<usize> = None;
 
-    let tokens: Vec<_> = ctx
-        .syntax()
-        .descendants_tokens(Direction::Next)
-        .filter(|t| t.kind() != CssSyntaxKind::EOF)
-        .collect();
+    let tokens = printed(&ctx);
 
     for (i, token) in tokens.iter().enumerate() {
-        let text = token.text_trimmed();
+        let (text, start, end) = (token.text, token.start, token.end);
         if text.is_empty() {
             continue;
         }
-        let start = usize::from(token.text_trimmed_range().start());
-        let end = usize::from(token.text_trimmed_range().end());
 
         // Drop the semicolon that terminates the last declaration in a block.
         // Only a declaration's: an at-rule statement such as `@apply x;` needs
         // its terminator, or `}` has to end it and the rule stops parsing as
         // one.
-        if token.kind() == CssSyntaxKind::SEMICOLON && terminates_declaration(token) {
+        if token.kind() == Some(CssSyntaxKind::SEMICOLON) && terminates_declaration(token) {
             let next_is_close = tokens
                 .get(i + 1)
-                .is_some_and(|t| t.kind() == CssSyntaxKind::R_CURLY);
+                .is_some_and(|t| t.kind() == Some(CssSyntaxKind::R_CURLY));
             if next_is_close {
                 prev_end = Some(end);
                 continue;
@@ -89,10 +82,35 @@ pub fn minify(source: &str, options: ParseOptions) -> Result<String> {
     Ok(ctx.restore_bom(out))
 }
 
+/// What to print of a stylesheet: everything written in it. The space of
+/// `.a .b` is a token, being a combinator; one with nothing after it to
+/// combine, before a `}` or the end, is left out.
+fn printed(ctx: &ParseCtx) -> Vec<Lexeme<'_>> {
+    let mut all: Vec<_> = lexemes(ctx, &ctx.syntax())
+        .filter(|t| t.kind() != Some(CssSyntaxKind::EOF))
+        .collect();
+    let ends: Vec<bool> = (1..=all.len())
+        .map(|next| {
+            all.get(next)
+                .is_none_or(|t| t.kind() == Some(CssSyntaxKind::R_CURLY))
+        })
+        .collect();
+    let mut ends = ends.into_iter();
+    all.retain(|t| {
+        !(ends.next() == Some(true) && t.kind() == Some(CssSyntaxKind::CSS_SPACE_LITERAL))
+    });
+    all
+}
+
+/// The node a token hangs off. A piece Biome skipped hangs off none.
+fn parent(token: &Lexeme) -> Option<CssSyntaxNode> {
+    token.token.as_ref()?.parent()
+}
+
 /// Is this semicolon the one ending a declaration, rather than an at-rule
 /// statement?
-fn terminates_declaration(token: &biome_css_syntax::CssSyntaxToken) -> bool {
-    token.parent().is_some_and(|parent| {
+fn terminates_declaration(token: &Lexeme) -> bool {
+    parent(token).is_some_and(|parent| {
         matches!(parent.kind(), CssSyntaxKind::CSS_DECLARATION_WITH_SEMICOLON)
     })
 }
@@ -103,8 +121,8 @@ fn terminates_declaration(token: &biome_css_syntax::CssSyntaxToken) -> bool {
 /// Read from the node the token hangs off, so `:not(...)` in a selector and
 /// `color:` in a body are told apart by the grammar rather than by their
 /// surroundings.
-fn is_selector_colon(token: &biome_css_syntax::CssSyntaxToken) -> bool {
-    token.parent().is_some_and(|parent| {
+fn is_selector_colon(token: &Lexeme) -> bool {
+    parent(token).is_some_and(|parent| {
         matches!(
             parent.kind(),
             CssSyntaxKind::CSS_PSEUDO_CLASS_SELECTOR
@@ -118,7 +136,7 @@ fn is_selector_colon(token: &biome_css_syntax::CssSyntaxToken) -> bool {
                 | CssSyntaxKind::CSS_PSEUDO_CLASS_FUNCTION_VALUE_LIST
                 | CssSyntaxKind::CSS_PSEUDO_CLASS_FUNCTION_NTH
                 | CssSyntaxKind::CSS_PSEUDO_ELEMENT_FUNCTION_SELECTOR
-                | CssSyntaxKind::CSS_PSEUDO_ELEMENT_FUNCTION_IDENTIFIER
+                | CssSyntaxKind::CSS_PSEUDO_ELEMENT_FUNCTION_CUSTOM_IDENTIFIER
         )
     })
 }
@@ -139,11 +157,7 @@ pub fn beautify(source: &str, options: ParseOptions) -> Result<String> {
     let mut prev_end: Option<usize> = None;
     let mut at_line_start = true;
 
-    let tokens: Vec<_> = ctx
-        .syntax()
-        .descendants_tokens(Direction::Next)
-        .filter(|t| t.kind() != CssSyntaxKind::EOF)
-        .collect();
+    let tokens = printed(&ctx);
 
     // Emit comments in stream order alongside the tokens they precede.
     let mut comment_idx = 0usize;
@@ -162,8 +176,7 @@ pub fn beautify(source: &str, options: ParseOptions) -> Result<String> {
     };
 
     for token in &tokens {
-        let start = usize::from(token.text_trimmed_range().start());
-        let text = token.text_trimmed();
+        let (text, start) = (token.text, token.start);
         if text.is_empty() {
             continue;
         }
@@ -207,7 +220,7 @@ pub fn beautify(source: &str, options: ParseOptions) -> Result<String> {
         }
 
         // Preserve a single blank line the author put between constructs.
-        if at_line_start && !out.is_empty() && token.kind() != CssSyntaxKind::R_CURLY {
+        if at_line_start && !out.is_empty() && token.kind() != Some(CssSyntaxKind::R_CURLY) {
             let gap = prev_end
                 .and_then(|pe| ctx.source().get(pe..start))
                 .unwrap_or("");
@@ -217,7 +230,7 @@ pub fn beautify(source: &str, options: ParseOptions) -> Result<String> {
         }
 
         match token.kind() {
-            CssSyntaxKind::L_CURLY => {
+            Some(CssSyntaxKind::L_CURLY) => {
                 if !at_line_start && !out.ends_with(' ') {
                     out.push(' ');
                 }
@@ -226,7 +239,7 @@ pub fn beautify(source: &str, options: ParseOptions) -> Result<String> {
                 out.push_str(nl);
                 at_line_start = true;
             }
-            CssSyntaxKind::R_CURLY => {
+            Some(CssSyntaxKind::R_CURLY) => {
                 // Minified input has no `;` on the last declaration of a block;
                 // a pretty-printer should put one back.
                 let content = out.trim_end();
@@ -248,16 +261,16 @@ pub fn beautify(source: &str, options: ParseOptions) -> Result<String> {
                 out.push_str(nl);
                 at_line_start = true;
             }
-            CssSyntaxKind::SEMICOLON => {
+            Some(CssSyntaxKind::SEMICOLON) => {
                 push(&mut out, &mut at_line_start, depth, ";");
                 out.push_str(nl);
                 at_line_start = true;
             }
-            CssSyntaxKind::COMMA => {
+            Some(CssSyntaxKind::COMMA) => {
                 push(&mut out, &mut at_line_start, depth, ",");
                 out.push(' ');
             }
-            CssSyntaxKind::COLON => {
+            Some(CssSyntaxKind::COLON) => {
                 push(&mut out, &mut at_line_start, depth, ":");
                 if !is_selector_colon(token) {
                     out.push(' ');
@@ -280,7 +293,7 @@ pub fn beautify(source: &str, options: ParseOptions) -> Result<String> {
             }
         }
         last_was_comment = false;
-        prev_end = Some(usize::from(token.text_trimmed_range().end()));
+        prev_end = Some(token.end);
     }
 
     // Trailing comments after the last token.
@@ -630,5 +643,24 @@ mod tests {
     #[test]
     fn merging_nothing_yields_an_empty_string() {
         assert_eq!(merge_stylesheets(&[], opts()).unwrap(), "");
+    }
+
+    // Biome 0.7.3 has no node for these, and hangs them on the `;` as skipped
+    // tokens.
+    #[test]
+    fn the_options_tailwind_adds_to_an_import_are_kept() {
+        for src in [
+            "@import \"tailwindcss\" source(none);",
+            "@import \"tailwindcss\" prefix(tw);",
+            "@import \"tailwindcss\" theme(static);",
+        ] {
+            for out in [
+                minify(src, ParseOptions::default()).unwrap(),
+                beautify(src, ParseOptions::default()).unwrap(),
+            ] {
+                let option = src.rsplit(' ').next().unwrap();
+                assert!(out.contains(option), "{src} -> {out}");
+            }
+        }
     }
 }

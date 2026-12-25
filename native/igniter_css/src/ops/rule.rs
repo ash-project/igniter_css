@@ -16,6 +16,7 @@ use crate::ops::{
 };
 use crate::trivia::{absorb_surrounding_blank_line, comment_ranges, deletion_span};
 use biome_css_syntax::CssSyntaxKind;
+use biome_rowan::Direction;
 
 /// Resolve a selector to exactly one top-level rule, or explain why not.
 pub fn resolve_rule(ctx: &ParseCtx, selector: &str) -> Result<Option<RuleRef>> {
@@ -119,17 +120,29 @@ fn append_with(
         )];
     };
     let last_start = usize::from(last.text_trimmed_range().start());
-    let last_end = usize::from(last.text_trimmed_range().end());
+    // Biome reads the space before a `}` into a selector it finds no `{` after.
+    let last_token = last
+        .descendants_tokens(Direction::Next)
+        .filter(|t| t.kind() != CssSyntaxKind::CSS_SPACE_LITERAL)
+        .last();
+    let last_end = usize::from(
+        last_token
+            .as_ref()
+            .map_or(last.text_trimmed_range(), |t| t.text_trimmed_range())
+            .end(),
+    );
 
-    // A declaration that is not `;`-terminated needs one before we add a sibling.
+    // A declaration that is not `;`-terminated needs one before we add a
+    // sibling, and so does anything else with no `;` or block at its end, such
+    // as an `@apply p-4` written last.
     let is_declaration = matches!(
         last.kind(),
         CssSyntaxKind::CSS_DECLARATION | CssSyntaxKind::CSS_DECLARATION_WITH_SEMICOLON
     );
-    let semi = if is_declaration && !ctx.source()[last_start..last_end].trim_end().ends_with(';') {
-        ";"
-    } else {
-        ""
+    let semi = match last_token.map(|t| t.kind()) {
+        Some(CssSyntaxKind::SEMICOLON) => "",
+        Some(CssSyntaxKind::R_CURLY) if !is_declaration => "",
+        _ => ";",
     };
 
     // Land after any comment trailing the last item, not between them.
@@ -636,5 +649,21 @@ mod tests {
             list_selectors(src, opts()).unwrap(),
             vec![".a,\n.b".to_string(), "#c".to_string()]
         );
+    }
+
+    #[test]
+    fn a_statement_with_no_semicolon_gets_one_before_what_follows() {
+        for (last, want) in [
+            ("@apply p-4", "@apply p-4;"),
+            ("--x: a:b", "--x: a:b;"),
+            ("color: red", "color: red;"),
+            ("&:hover { gap: 1px }", "&:hover { gap: 1px }"),
+        ] {
+            let ctx = ParseCtx::new(format!(".a {{\n  {last}\n}}\n"), opts());
+            let rule = find_top_level_rules(&ctx).remove(0);
+            let edits = append_to_body(&ctx, &rule, "margin: 0;");
+            let out = crate::edit::apply_edits(ctx.source(), edits).unwrap();
+            assert_eq!(out, format!(".a {{\n  {want}\n  margin: 0;\n}}\n"));
+        }
     }
 }
