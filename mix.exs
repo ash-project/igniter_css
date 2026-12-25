@@ -4,7 +4,7 @@
 
 defmodule IgniterCss.MixProject do
   use Mix.Project
-  @version "1.1.3"
+  @version "1.2.0"
   @source_url "https://github.com/ash-project/igniter_css"
 
   @description """

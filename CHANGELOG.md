@@ -61,6 +61,15 @@ SPDX-License-Identifier: MIT
 - feat(css): add CSS parser with AST transformation support
  [#1](https://github.com/ash-project/igniter_css/pull/1)
 
+## [v1.2.0](https://github.com/ash-project/igniter_css/compare/v1.1.3...v1.2.0) (2026-12-25)
+
+
+
+
+### Features:
+
+* deeply nested or broken CSS is parsed or refused with an error (#55) by Shahryar Tavakkoli
+
 ## [v1.1.3](https://github.com/ash-project/igniter_css/compare/v1.1.2...v1.1.3) (2026-12-19)
 
 
