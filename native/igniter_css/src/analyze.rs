@@ -682,7 +682,7 @@ pub struct Diagnostic {
 }
 
 impl Validation {
-    fn refused(message: String) -> Self {
+    pub(crate) fn refused(message: String) -> Self {
         Validation {
             valid: false,
             diagnostics: 0,

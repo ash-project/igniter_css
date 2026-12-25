@@ -16,6 +16,7 @@
 //! * [`ops`] -- the codemods, all diff-minimal and idempotent
 //! * [`analyze`] -- read-only queries
 //! * [`transform`] -- whole-file minify/beautify/merge, explicitly *not* codemods
+//! * [`stack`] -- the thread each call runs on, with a stack that fits its text
 //! * [`nif`] -- the Elixir boundary
 
 pub mod analyze;
@@ -27,5 +28,6 @@ pub mod helpers;
 pub mod locate;
 pub mod nif;
 pub mod ops;
+pub mod stack;
 pub mod transform;
 pub mod trivia;
